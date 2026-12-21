@@ -75,15 +75,22 @@ jobs:
       - name: Build web image
         shell: bash
         run: |
-          # --file selects the Dockerfile. The final dot is the build
-          # context, which determines what local files Docker can access.
-          # This creates a local image tagged www. Publishing happens
-          # after Trivy has scanned it.
-          docker build \
-            --file .build/www/Dockerfile \
-            --tag "${IMAGE_REPOSITORY}:www" \
-            .
+          # Fetch the maintained Dockerfile from dragonfly-docker for each build.
+          # Keep the temporary copy on the runner, not in this repository.
+          dockerfile=$(mktemp "${RUNNER_TEMP}/dragonfly-Dockerfile.XXXXXX")
+          trap 'rm -f -- "$dockerfile"' EXIT
+          curl --fail --silent --show-error --location --retry 3 \
+            --proto '=https' --proto-redir '=https' \
+            --output "$dockerfile" \
+            https://raw.githubusercontent.com/webpwnized/dragonfly-docker/main/.build/www/Dockerfile
+          test -s "$dockerfile"
 
+          # Read that Dockerfile from stdin and keep the current build context.
+          # The image stays local until the existing scan and publish steps run.
+          docker build \
+            --file - \
+            --tag "${IMAGE_REPOSITORY}:www" \
+            . < "$dockerfile"
       - name: Scan web image with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
