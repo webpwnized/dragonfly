@@ -22,3 +22,17 @@ updates:
       workflow-actions:
         patterns:
           - "*"
+
+    # Pre-commit hook updates for main.
+  - package-ecosystem: pre-commit
+    directory: /
+    target-branch: main
+    schedule:
+      interval: weekly
+
+  # Pre-commit hook updates for development.
+  - package-ecosystem: pre-commit
+    directory: /
+    target-branch: development
+    schedule:
+      interval: weekly
