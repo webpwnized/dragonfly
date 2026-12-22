@@ -1,89 +1,87 @@
-# Define the name of the workflow.
 name: Scan Application with StackHawk
 
-# Define when the workflow should be triggered.
 on:
-  # Trigger the workflow on the following events:
-
-  # Scan changed files in Pull Requests (diff-aware scanning).
+  # Scan the checked-out pull request merge commit, not a list of changed files.
   pull_request: {}
-
-  # Trigger the workflow on-demand through the GitHub Actions interface.
   workflow_dispatch: {}
 
-  # Scan mainline branches (main and development) and report all findings.
+  # Run automatically after pushes to development.
   push:
     branches: ["development"]
 
-# Define the jobs that should be executed in this workflow.
 jobs:
-  # Job to run StackHawk HawkScan as a GitHub Action.
   hawkscan-job:
     name: StackHawk HawkScan Github Action
-
-    # Specify the runner environment. Use the latest version of Ubuntu.
     runs-on: ubuntu-latest
-
-    # Define permissions for specific GitHub Actions.
     permissions:
-      actions: read          # Permission to read GitHub Actions.
-      contents: read         # Permission to read repository contents.
-      security-events: write # Permission to write security events.
+      actions: read
+      contents: read
+      security-events: write
 
-    # Define the steps that should be executed in this job.
     steps:
-      # Step 1: Checkout the application source code from the repository.
-      - name: Checkout code
+      # Step 1: Check out the app at the workspace root for Git and SARIF.
+      - name: Checkout Dragonfly
         uses: actions/checkout@v7
         with:
-          path: dragonfly
+          persist-credentials: false
 
-      # Step 2: Checkout the Dockerfile source code from the repository.
-      - name: Checkout code
+      # Step 2: Use the canonical Docker files from dragonfly-docker.
+      - name: Checkout Dragonfly Docker files
         uses: actions/checkout@v7
         with:
           repository: webpwnized/dragonfly-docker
           path: dragonfly-docker
+          persist-credentials: false
 
-      # Step X: Testing
-      - name: Test
-        run: ls -lah
-
-      # Step 2: Build and Start Containers 
-      - name: Build and Start Containers
+      # Step 3: Serve this checkout, not the default-branch copy in the image.
+      - name: Build and Start Dragonfly
         working-directory: dragonfly-docker
+        shell: bash
         run: |
-          # Start the www service using the Docker project's Compose file.
-          docker compose -f .build/docker-compose.yaml up -d --build www
+          test -f "$GITHUB_WORKSPACE/src/index.php"
+          echo "Serving Dragonfly commit $(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)."
+          docker compose -f .build/docker-compose.yaml run \
+            --build --detach --name dragonfly-hawkscan \
+            --publish 127.0.0.1:8888:80 \
+            --volume "$GITHUB_WORKSPACE/src:/var/www/dragonfly:ro" \
+            www
 
-      # Step 3: Wait for Dragonfly to answer on the published port.
+      # Step 4: Wait for the application to return HTTP 200.
       - name: Check Web Application
         shell: bash
         run: |
-          # Compose can report "Started" before the web server accepts HTTP.
-          # Retry startup errors for a bounded period.
-          for attempt in {1..10}; do
+          max_attempts=10
+          for ((attempt=1; attempt<=max_attempts; attempt++)); do
             if status=$(curl --silent --show-error --max-time 3 \
                 --output /dev/null --write-out '%{http_code}' \
-                http://127.0.0.1:8888/) &&
-                [[ "$status" == "200" ]]; then
+                http://127.0.0.1:8888/) && [[ "$status" == "200" ]]; then
               echo "Dragonfly is ready on port 8888."
               exit 0
             fi
-
-            echo "Readiness attempt $attempt of 15 did not return HTTP 200."
-            sleep 2
+            echo "Readiness attempt $attempt of $max_attempts did not return HTTP 200."
+            if ((attempt < max_attempts)); then
+              sleep 2
+            fi
           done
 
+          docker logs --tail 100 dragonfly-hawkscan || true
           echo "::error::Dragonfly did not return HTTP 200 on port 8888."
           exit 1
 
-      # Step 7: Run StackHawk Scan
+      # Step 5: Generate SARIF without the deprecated built-in uploader.
       - name: Run StackHawk Scan
+        id: hawkscan
         uses: stackhawk/hawkscan-action@v3
         with:
-          apiKey: ${{ secrets.HAWK_API_KEY }}     # Secret key for authentication.
-          configurationFiles: dragonfly/.config/stackhawk/stackhawk.yaml  # Path to configuration file.
-          codeScanningAlerts: true   # Enable code scanning alerts.
-          githubToken: ${{ github.token }}   # GitHub token for authentication to Code Scanning Alerts
+          apiKey: ${{ secrets.HAWK_API_KEY }}
+          configurationFiles: .config/stackhawk/stackhawk.yaml
+          args: --sarif-ghas
 
+      # Step 6: Upload any report produced without masking scanner failures.
+      - name: Upload StackHawk SARIF
+        if: ${{ !cancelled() && (steps.hawkscan.outcome == 'success' || hashFiles('stackhawk-ghas.sarif') != '') }}
+        uses: github/codeql-action/upload-sarif@v4.39.6
+        with:
+          sarif_file: stackhawk-ghas.sarif
+          checkout_path: ${{ github.workspace }}
+          category: stackhawk
