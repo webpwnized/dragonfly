@@ -6,7 +6,6 @@ on:
     types: [opened, reopened, synchronize, ready_for_review]
 
 permissions: {}
-
 jobs:
   merge:
     if: >-
@@ -22,7 +21,6 @@ jobs:
       PR_NUMBER: ${{ github.event.pull_request.number }}
       PR_HEAD: ${{ github.event.pull_request.head.sha }}
       PR_BASE: ${{ github.event.pull_request.base.ref }}
-
     steps:
       - name: Verify the diff and merge
         shell: python
@@ -37,7 +35,6 @@ jobs:
           head = os.environ["PR_HEAD"]
           base = os.environ["PR_BASE"]
           path = f"repos/{repo}/pulls/{number}"
-
           workflow_path = re.compile(r"\.github/workflows/[^/]+\.ya?ml")
           identifier = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
           version = (
@@ -55,7 +52,6 @@ jobs:
               rf"(?P<comment_version>{version}))?"
               rf"(?P<trailing>[ \t]*)"
           )
-
           def api(*args):
               response = subprocess.check_output(
                   ["gh", "api", *args], text=True
@@ -65,7 +61,6 @@ jobs:
           def leave_open(reason):
               print(f"Leaving open: {reason}", flush=True)
               raise SystemExit(0)
-
           def matches_event(pr):
               return (
                   pr["state"] == "open"
@@ -75,11 +70,9 @@ jobs:
                   and pr["base"]["ref"] == base
                   and pr["head"]["sha"] == head
               )
-
           def block_problem(removed, added):
               if len(removed) != len(added):
                   return "a patch block has unequal numbers of removed and added lines"
-
               for old, new in zip(removed, added):
                   before = action_line.fullmatch(old)
                   after = action_line.fullmatch(new)
@@ -89,7 +82,6 @@ jobs:
                           "(remote Action, version tag or full SHA, optional "
                           "version-only comment)"
                       )
-
                   if before["ref"] == after["ref"]:
                       return "a changed uses: line keeps the same Action ref"
 
@@ -100,7 +92,6 @@ jobs:
                           return f"a changed uses: line also changes {field}"
 
               return None
-
           def file_problem(file):
               if not workflow_path.fullmatch(file["filename"]):
                   return "the file is outside .github/workflows/*.yml or *.yaml"
@@ -110,12 +101,10 @@ jobs:
               patch = file.get("patch")
               if not patch:
                   return "GitHub supplied no patch for this file"
-
               removed = []
               added = []
               total_removed = 0
               total_added = 0
-
               for line in patch.splitlines():
                   if line.startswith("-"):
                       removed.append(line[1:])
@@ -131,7 +120,6 @@ jobs:
                       added.clear()
                   elif line != r"\ No newline at end of file":
                       return "GitHub supplied an unexpected patch line"
-
               problem = block_problem(removed, added)
               if problem:
                   return problem
@@ -145,29 +133,75 @@ jobs:
                   return "patch line counts do not match GitHub's file totals"
 
               return None
-
           pr = api(path)
           if not matches_event(pr):
               leave_open("the PR no longer matches the triggering event")
 
           pages = api("--paginate", "--slurp", f"{path}/files?per_page=100")
           files = [file for page in pages for file in page]
-
           if not files or len(files) >= 3000:
               leave_open("the file list is empty or has reached GitHub's API limit")
           if len(files) != pr["changed_files"]:
               leave_open("the file list does not match the PR's changed-file count")
 
+          def ggshield_problem(file, base_sha):
+              import base64
+              from urllib.parse import quote
+
+              if file["status"] != "modified" or file["additions"] != 1 or file["deletions"] != 1:
+                  return "expected exactly one in-place revision replacement"
+
+              filename = ".pre-commit-config.yaml"
+              def read_blob(sha):
+                  if re.fullmatch(r"[0-9a-f]{40}", sha) is None:
+                      raise ValueError("unexpected commit SHA")
+                  item = api(f"repos/{repo}/contents/{filename}?ref={quote(sha, safe='')}")
+                  if item["type"] != "file" or item["encoding"] != "base64":
+                      raise ValueError("expected a regular base64-encoded file")
+                  return base64.b64decode("".join(item["content"].split()), validate=True)
+
+              try:
+                  before = read_blob(base_sha).splitlines(keepends=True)
+                  after = read_blob(head).splitlines(keepends=True)
+              except (ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+                  return "could not verify both config blobs"
+
+              if len(before) != len(after):
+                  return "the config gained or lost lines"
+              changes = [i for i, (old, new) in enumerate(zip(before, after)) if old != new]
+              if len(changes) != 1:
+                  return "the config differs by more than the expected pin"
+              i = changes[0]
+              repo_line = rb"(?P<indent> +)- repo: https://github\.com/gitguardian/ggshield\r?\n"
+              known = [j for j, line in enumerate(before) if re.fullmatch(repo_line, line)]
+              if known != [i - 1]:
+                  return "the changed line is not immediately under the one trusted ggshield repo"
+              indent = re.fullmatch(repo_line, before[i - 1])["indent"]
+              rev_line = re.escape(indent) + rb"  rev: v?([0-9]+)\.([0-9]+)\.([0-9]+)(\r?\n)"
+              old = re.fullmatch(rev_line, before[i])
+              new = re.fullmatch(rev_line, after[i])
+              if old is None or new is None or old[4] != new[4]:
+                  return "the change is not a clean ggshield release pin"
+              from_version = tuple(map(int, old.groups()[:3]))
+              to_version = tuple(map(int, new.groups()[:3]))
+              if to_version[0] != from_version[0] or to_version <= from_version:
+                  return "major upgrades and non-forward changes require review"
+              return None
+
+          precommit_file = ".pre-commit-config.yaml"
+          precommit = len(files) == 1 and files[0]["filename"] == precommit_file
           for file in files:
-              problem = file_problem(file)
+              if precommit:
+                  problem = ggshield_problem(file, pr["base"]["sha"])
+              else:
+                  problem = file_problem(file)
               if problem:
                   leave_open(f"{ascii(file['filename'])}: {problem}")
-
           current = api(path)
           if not matches_event(current) or current["base"]["sha"] != pr["base"]["sha"]:
               leave_open("the PR or target branch changed during verification")
 
-          print(f"Verified {len(files)} workflow file(s). Requesting merge.", flush=True)
+          print(f"Verified {len(files)} eligible dependency file(s). Requesting merge.", flush=True)
           result = api("--method", "PUT", f"{path}/merge", "-f", f"sha={head}")
           if not result["merged"]:
               raise SystemExit(result["message"])
