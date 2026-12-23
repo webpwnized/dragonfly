@@ -1,11 +1,15 @@
 name: Scan Application with StackHawk
 
 on:
-  # Scan the checked-out pull request merge commit, not a list of changed files.
-  pull_request: {}
+  # Skip pull requests that only update pre-commit hooks.
+  pull_request:
+    paths-ignore:
+      - '.pre-commit-config.yaml'
+
+  # Allow manual scans.
   workflow_dispatch: {}
 
-  # Run automatically after pushes to development.
+  # Scan pushes to development.
   push:
     branches: ["development"]
 
